@@ -20,7 +20,7 @@ CoEvol-NO 提出了一种多演算（Co-Evolution）框架用于神经算子。�
 
 ### 核心特性
 
-- 预测-校正（PC）机制：通过 autograd 计算精确 Jacobian 梯度
+- 预测-校正（PC）机制：默认通过解析公式计算 S 的完整梯度，也可切换为 autograd
 - 动量 + LayerScale：稳定深层演化训练
 - 线性复杂度注意力：O(NMC)，M << N
 - 同时支持结构化网格和非结构化网格输入
@@ -31,8 +31,10 @@ CoEvol-NO 提出了一种多演算（Co-Evolution）框架用于神经算子。�
 ```
 预测器:   S_pred = CrossAttn(Q=S, K=X, V=X)
 校正损失: L_S = -<S, S_pred>  (点积)  或  ||S - S_pred||² / 2  (L2)
-精确梯度: ∇_S L_S = (S - S_pred) - J_S^T (S - S_pred)   [精确]
-          ∇_S L_S ≈ S - S_pred                              [一阶近似]
+设 J = ∂S_pred / ∂S
+点积梯度: ∇_S L_S = -S_pred - J^T S
+L2 梯度:  ∇_S L_S = (S - S_pred) - J^T (S - S_pred)
+一阶近似: 省略上式中含 J 的项
 动量更新: m_t = β · m_{t-1} + ∇_S L_S
 状态更新: S_t = S_{t-1} - η · m_t
 ```
@@ -75,15 +77,43 @@ bash scripts/run_pipe.sh /path/to/AI4PDE/pipe 0
 bash scripts/run_airfoil.sh /path/to/AI4PDE/airfoil/naca 0
 ```
 
+Darcy 目录须直接包含两个 `piececonst_r421_N1024_smooth*.mat`，按步长 5 将 421×421 采样为 85×85。输入 `coeff` 使用 float32，标签 `sol` 保留 MAT 中的浮点精度。Elasticity 目录下须包含 `elasticity/Meshes`。`run_airfoil.sh` 读取 `NACA_Cylinder_{X,Y,Q}.npy`；工业翼型 AirfRANS 使用下方的独立入口。
+
+### PDE 默认配置与复现口径
+
+各脚本和 `python -m tasks.pde_benchmarks.run --config configs/pde/<任务>.yaml --data_path <路径>` 使用同一份配置。以下为复现实验选用的 `s_exact` 设置；[旧版配置](https://github.com/IDLE-Cloud/CoEvol-NO/tree/cf5903b/configs/pde) 可按提交查询。
+
+| 配置 | Batch | Seed | QKV 偏置 | 输出头前 LayerNorm | DropPath 上限 | 梯度裁剪 |
+|---|---:|---:|---|---|---:|---:|
+| [Elasticity](configs/pde/elasticity.yaml) | 1 | 0 | 开 | 关 | 0.1 | 无 |
+| [NACA Airfoil](configs/pde/airfoil.yaml) | 4 | 0 | 开 | 开 | 0.1 | 0.1 |
+| [Pipe](configs/pde/pipe.yaml) | 8 | 42 | 开 | 关 | 0.1 | 无 |
+| [Darcy](configs/pde/darcy.yaml) | 4 | 0 | 开 | 开 | 0.2 | 无 |
+| [Navier–Stokes](configs/pde/ns.yaml) | 2 | 0 | 关 | 关 | 0.1 | 无 |
+
+静态任务的默认值来自单 seed 多配置复现；比较的是各配置 500 轮中最低的测试集相对 L2，不是独立验证集选模或多 seed 均值。Elasticity 用 H200，NACA 和 Darcy 用 H100，均为 PyTorch 2.7.1+cu128。Pipe 使用 H100、NVIDIA PyTorch 25.02 容器与 `training.matmul_precision: high`（允许 TF32）；其余任务的 CUDA 矩阵乘默认 `highest`。硬件、PyTorch 版本和计算精度会影响结果。NS 采用零噪声训练。
+
+### 暂停、续训与复评
+
+```bash
+bash scripts/run_ns.sh /path/to/NavierStokes_V1e-5_N1200_T20.mat 0 --save_dir runs/ns --stop_after_epochs 1
+bash scripts/run_ns.sh /path/to/NavierStokes_V1e-5_N1200_T20.mat 0 --save_dir runs/ns --resume_from runs/ns/ns.pt
+bash scripts/run_ns.sh /path/to/NavierStokes_V1e-5_N1200_T20.mat 0 --save_dir runs/ns --resume_from runs/ns/ns_best.pt --eval
+```
+
+`<任务>.pt` 用于从最近一次保存的轮次续训，`<任务>_best.pt` 保存最早达到最低测试误差的权重（NS 按 `test_full_loss`，其余按 `rel_err`，不舍入）。复评末轮时把最后一条命令中的 `ns_best.pt` 换成训练完成的 `ns.pt`。`--eval` 不更新权重。续训需保持配置和数据路径一致；旧版只有权重的文件仅可复评。
+
+每个配置/种子使用独立目录。`--stop_after_epochs` 不改变总学习率日程；`--smoke_batches 2` 仅做两个训练和测试批次，不写断点。JSONL 轮次从 1 计数；NS 训练回填真值，评测回填预测，`test_full_loss` 对每个样本整段求相对 L2 后平均，`test_step_loss` 是逐步平均。
+
 ### 工业任务
 
 ```bash
-# 翼型设计（AirfRANS 数据集）
-python tasks/airfoil_design/run.py --config configs/airfoil/full.yaml --data_path /path/to/Dataset
-
-# 汽车设计（ShapeNetCar 数据集）
-python tasks/car_design/run.py --config configs/car/default.yaml --data_path /path/to/ShapeNetCar
+pip install -r requirements-industrial.txt
+python -m tasks.airfoil_design.run --config configs/airfoil/paper.yaml --data_path /path/to/Dataset --task full
+python -m tasks.car_design.run --config configs/car/default.yaml --data_path /path/to/training_data --fold_id 0
 ```
+
+AirfRANS 用 `manifest.json` 与 `<case>/<case>_{internal.vtu,aerofoil.vtp}`，支持 `full/scarce/reynolds/aoa`。七维输入只含坐标、来流速度、距离和法向量；根据边界坐标确定表面，求解场 `U/p/nut` 仅作标签。仅训练集拟合标准化统计。论文规模配置为 398 轮、批量 1、宽度与 latent 数均为 128，原 `full.yaml` 保留不同设置。Car 支持 `param0` 至 `param8` 的原始 VTK，或已处理的 `train/*.pt` 和 `test/*.pt`（`x[N,7]`, `y[N,4]`, `surf[N]`，按输入单位评测）。用 `--save_path` 指定独立目录，`--resume_from <目录>/airfoil.pt` 或 `car.pt` 续训，加 `--eval` 仅复评。字段 MSE 与逐算例体积速度/表面压力相对 L2 是诊断量；不包含升阻力积分或 Spearman 评测。
 
 ### 模型 API
 
@@ -99,7 +129,7 @@ model = CoEvolNO(
 
 # 非结构化网格输入（翼型、汽车等任务）
 model = CoEvolNO(
-    in_channels=0, coord_dim=7,  # 汽车任务用 coord_dim=3
+    in_channels=0, coord_dim=7,  # Car 与 AirfRANS 都使用 7 通道输入
     depth=8, num_latents=32, dim_lat=256, dim_tok=256,
 )
 
@@ -156,8 +186,9 @@ x_out, momentum = pcffn(x, momentum)
 ### 等价性验证
 
 ```bash
-python tests/test_analytical.py   # S/X 梯度等价性（17 项全通过）
-python tests/test_pcffn.py        # PCFFN 等价性（全部通过）
+python tests/test_analytical.py
+python tests/test_pcffn.py
+python -m pytest -q  # 需安装 pytest；工业任务测试还需 requirements-industrial.txt
 ```
 
 ### 速度基准
@@ -224,7 +255,7 @@ CoEvol-NO/
 
 工业任务额外依赖：
 - `torch_geometric`（翼型、汽车任务）
-- `pyvista`（翼型任务数据加载）
+- `pyvista` 和 VTK（AirfRANS 与原始 ShapeNetCar 数据加载）
 
 ## 引用
 

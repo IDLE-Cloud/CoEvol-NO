@@ -15,7 +15,7 @@ training:
   epochs: 500
   batch_size: 8
   scheduler: CosineAnnealingLR
-  weight_decay: 1e-5
+  weight_decay: 1.0e-5
 
 data:
   task: elasticity

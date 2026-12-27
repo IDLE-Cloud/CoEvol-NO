@@ -1,12 +1,18 @@
 """Unified entry point for PDE benchmark experiments.
 
 Usage:
-    python tasks/pde_benchmarks/run.py --config configs/pde/pipe.yaml
+    python tasks/pde_benchmarks/run.py --config configs/pde/pipe.yaml --data_path /path/to/pipe
     python tasks/pde_benchmarks/run.py --config configs/pde/darcy.yaml --data_path /path/to/data
 """
 
 import argparse
 import logging
+from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import yaml
 
 import torch
@@ -46,7 +52,8 @@ def build_model(cfg, data_info):
             fun_dim=data_info.get('in_channels', 1),
             out_dim=n_hidden,
             slice_num=model_cfg.get('num_latents', 32),
-            H=res, W=res,
+            H=None if data_info['task_type'] == 'elasticity' else res,
+            W=None if data_info['task_type'] == 'elasticity' else data_info.get('width', res),
             use_pc_attn=model_cfg.get('use_pc_attn', True),
             use_pc_ffn=model_cfg.get('use_pc_ffn', False),
             loss_type=model_cfg.get('s_loss_type', 'dot product'),
@@ -67,7 +74,6 @@ def build_model(cfg, data_info):
         'num_heads': model_cfg.get('num_heads', 8),
         'mlp_ratio': model_cfg.get('mlp_ratio', 1.0),
         'drop_path_rate': model_cfg.get('drop_path_rate', 0.1),
-        'attn_drop_path': model_cfg.get('attn_drop_path', 0.),
         'qkv_bias': model_cfg.get('qkv_bias', True),
         # PC attention
         'x_exact_update': model_cfg.get('x_exact_update', False),
@@ -124,6 +130,15 @@ def main():
     parser.add_argument('--data_path', type=str, default=None, help='Override data path')
     parser.add_argument('--gpu', type=str, default='0')
     parser.add_argument('--eval', action='store_true')
+    parser.add_argument('--resume_from')
+    parser.add_argument('--save_dir')
+    parser.add_argument('--epochs', type=int)
+    parser.add_argument('--seed', type=int)
+    parser.add_argument('--stop_after_epochs', type=int, help='Pause without shortening the LR schedule')
+    parser.add_argument('--checkpoint_every', type=int)
+    parser.add_argument('--pause_file', help='Pause after a complete epoch when this file appears')
+    parser.add_argument('--time_limit', type=float, help='Pause at an epoch boundary after this Unix timestamp')
+    parser.add_argument('--smoke_batches', type=int, help='Partial train/test pass, no checkpoint')
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -139,27 +154,28 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s",
                         handlers=[logging.StreamHandler()])
 
-    set_seed(data_cfg.get('seed', 42))
     if torch.cuda.is_available():
         torch.cuda.set_device(int(args.gpu))
+    if args.seed is not None:
+        data_cfg['seed'] = args.seed
+    set_seed(data_cfg.get('seed', 42))
 
     loader_kwargs = {'data_path': data_path, 'ntrain': ntrain, 'ntest': ntest}
     if task in ('darcy', 'ns'):
         loader_kwargs['downsample'] = downsample
-    if task == 'airfoil':
-        loader_kwargs['downsamplex'] = data_cfg.get('downsamplex', 1)
-        loader_kwargs['downsampley'] = data_cfg.get('downsampley', 1)
-    if task == 'pipe':
+    if task in ('airfoil', 'pipe'):
         loader_kwargs['downsamplex'] = data_cfg.get('downsamplex', 1)
         loader_kwargs['downsampley'] = data_cfg.get('downsampley', 1)
 
     data_info = LOADERS[task](**loader_kwargs)
     model = build_model(cfg, data_info)
-    print(model)
     print(f"Total params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
-
-    train_cfg = cfg.get('training', {})
-    train_cfg['save_name'] = data_cfg.get('save_name', task)
+    train_cfg = dict(cfg.get('training', {}), model=cfg['model'], data=dict(data_cfg, data_path=data_path),
+                     save_name=data_cfg.get('save_name', task), eval=args.eval)
+    for key in ('epochs', 'save_dir', 'resume_from', 'stop_after_epochs', 'checkpoint_every',
+                'smoke_batches', 'pause_file', 'time_limit'):
+        if getattr(args, key) is not None:
+            train_cfg[key] = getattr(args, key)
     train_pde(model, data_info, train_cfg)
 
 

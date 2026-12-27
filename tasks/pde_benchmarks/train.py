@@ -1,43 +1,36 @@
-import os
 import logging
+from pathlib import Path
+import random
+import time
+
 import numpy as np
 import scipy.io as scio
 import torch
 import torch.nn.functional as F
 from einops import rearrange
+from torch.utils.data import DataLoader, TensorDataset
 
+from utils.checkpoint import record_epoch, restore_checkpoint, save_checkpoint
 from utils.loss import TestLoss
-from utils.normalizer import UnitTransformer, UnitGaussianNormalizer
+from utils.normalizer import UnitTransformer
 
 
 logger = logging.getLogger(__name__)
 
 
-def setup_file_logger(log_path):
-    """Add a file handler to the module logger if not already attached."""
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    for h in logger.handlers:
-        if isinstance(h, logging.FileHandler) and h.baseFilename == os.path.abspath(log_path):
-            return
-    fh = logging.FileHandler(log_path, mode='a')
-    fh.setFormatter(logging.Formatter('%(asctime)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
-    logger.addHandler(fh)
-    logger.setLevel(logging.INFO)
-
-
 def set_seed(seed=42):
+    random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
 
 def count_parameters(model):
-    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Total Trainable Params: {total_params}")
-    return total_params
+    total = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f'Total Trainable Params: {total}')
+    return total
 
 
 def central_diff(x, h, resolution):
@@ -48,397 +41,251 @@ def central_diff(x, h, resolution):
     return grad_x, grad_y
 
 
-# ---------------------------------------------------------------------------
-# Data loaders for each PDE task
-# ---------------------------------------------------------------------------
+def _grid(size):
+    axis = np.linspace(0, 1, size)
+    x, y = np.meshgrid(axis, axis)
+    return torch.tensor(np.c_[x.ravel(), y.ravel()], dtype=torch.float).unsqueeze(0)
+
+
+def _check_split(ntrain, ntest, total):
+    if min(ntrain, ntest) < 1 or ntrain + ntest > total:
+        raise ValueError(f'Invalid split: {ntrain} train + {ntest} test from {total} samples')
+
 
 def load_darcy(data_path, ntrain, ntest, downsample):
-    r = downsample
-    h = int(((421 - 1) / r) + 1)
-    s = h
+    def read(part, n):
+        data = scio.loadmat(Path(data_path) / f'piececonst_r421_N1024_smooth{part}.mat',
+                            variable_names=['coeff', 'sol'])
+        fields = []
+        for key in ('coeff', 'sol'):
+            a = data[key]
+            if n < 1 or len(a) < n or a.shape[1:] != (421, 421):
+                raise ValueError(f'Invalid Darcy {key} shape {a.shape} for {n} samples')
+            fields.append(torch.from_numpy(a[:n, ::downsample, ::downsample].reshape(n, -1)))
+        coeff, sol = fields
+        return coeff.float(), sol if sol.is_floating_point() else sol.float()
 
-    train_data = scio.loadmat(os.path.join(data_path, 'piececonst_r421_N1024_smooth1.mat'))
-    x_train = train_data['coeff'][:ntrain, ::r, ::r][:, :s, :s].reshape(ntrain, -1)
-    x_train = torch.from_numpy(x_train).float()
-    y_train = train_data['sol'][:ntrain, ::r, ::r][:, :s, :s].reshape(ntrain, -1)
-    y_train = torch.from_numpy(y_train)
-
-    test_data = scio.loadmat(os.path.join(data_path, 'piececonst_r421_N1024_smooth2.mat'))
-    x_test = test_data['coeff'][:ntest, ::r, ::r][:, :s, :s].reshape(ntest, -1)
-    x_test = torch.from_numpy(x_test).float()
-    y_test = test_data['sol'][:ntest, ::r, ::r][:, :s, :s].reshape(ntest, -1)
-    y_test = torch.from_numpy(y_test)
-
-    x_normalizer = UnitTransformer(x_train)
-    y_normalizer = UnitTransformer(y_train)
-    x_train = x_normalizer.encode(x_train)
-    x_test = x_normalizer.encode(x_test)
-    y_train = y_normalizer.encode(y_train)
-
-    x_grid = np.linspace(0, 1, s)
-    y_grid = np.linspace(0, 1, s)
-    x_grid, y_grid = np.meshgrid(x_grid, y_grid)
-    pos = torch.tensor(np.c_[x_grid.ravel(), y_grid.ravel()], dtype=torch.float).unsqueeze(0)
-
+    size = 420 // downsample + 1
+    x_train, y_train = read(1, ntrain)
+    x_test, y_test = read(2, ntest)
+    xn, yn = UnitTransformer(x_train), UnitTransformer(y_train)
     return {
-        'x_train': x_train, 'y_train': y_train,
-        'x_test': x_test, 'y_test': y_test,
-        'pos': pos, 'x_normalizer': x_normalizer, 'y_normalizer': y_normalizer,
-        'resolution': s, 'in_channels': 1, 'coord_dim': 2,
+        'x_train': xn.encode(x_train).unsqueeze(-1), 'y_train': yn.encode(y_train),
+        'x_test': xn.encode(x_test).unsqueeze(-1), 'y_test': y_test,
+        'pos': _grid(size), 'x_normalizer': xn, 'y_normalizer': yn,
+        'resolution': size, 'in_channels': 1, 'coord_dim': 2,
         'task_type': 'grid', 'use_derivative_loss': True,
     }
 
 
 def load_ns(data_path, ntrain, ntest, downsample, T_in=10, T_out=10):
-    r = downsample
-    h = int(((64 - 1) / r) + 1)
-    data = scio.loadmat(data_path)
-    u_all = data['u']
-
-    train_a = u_all[:ntrain, ::r, ::r, :T_in][:, :h, :h, :].reshape(ntrain, -1, T_in)
-    train_a = torch.from_numpy(train_a)
-    train_u = u_all[:ntrain, ::r, ::r, T_in:T_out + T_in][:, :h, :h, :].reshape(ntrain, -1, T_out)
-    train_u = torch.from_numpy(train_u)
-
-    test_a = u_all[-ntest:, ::r, ::r, :T_in][:, :h, :h, :].reshape(ntest, -1, T_in)
-    test_a = torch.from_numpy(test_a)
-    test_u = u_all[-ntest:, ::r, ::r, T_in:T_out + T_in][:, :h, :h, :].reshape(ntest, -1, T_out)
-    test_u = torch.from_numpy(test_u)
-
-    x = np.linspace(0, 1, h)
-    y = np.linspace(0, 1, h)
-    x, y = np.meshgrid(x, y)
-    pos = torch.tensor(np.c_[x.ravel(), y.ravel()], dtype=torch.float).unsqueeze(0)
-
+    u = scio.loadmat(data_path, variable_names=['u'])['u']
+    _check_split(ntrain, ntest, len(u))
+    if u.ndim != 4 or u.shape[1:3] != (64, 64) or u.shape[-1] < T_in + T_out:
+        raise ValueError(f'Invalid NS shape {u.shape}')
+    size = 63 // downsample + 1
+    u = torch.from_numpy(u[:, ::downsample, ::downsample, :T_in + T_out]).float().flatten(1, 2)
     return {
-        'x_train': train_a, 'y_train': train_u,
-        'x_test': test_a, 'y_test': test_u,
-        'pos': pos, 'resolution': h, 'in_channels': T_in, 'coord_dim': 2,
+        'x_train': u[:ntrain, :, :T_in], 'y_train': u[:ntrain, :, T_in:],
+        'x_test': u[-ntest:, :, :T_in], 'y_test': u[-ntest:, :, T_in:],
+        'pos': _grid(size), 'resolution': size, 'in_channels': T_in, 'coord_dim': 2,
         'task_type': 'ns', 'T_out': T_out,
     }
 
 
 def load_elasticity(data_path, ntrain, ntest):
-    input_s = np.load(os.path.join(data_path, 'elasticity/Meshes/Random_UnitCell_sigma_10.npy'))
-    input_s = torch.tensor(input_s, dtype=torch.float).permute(1, 0)
-    input_xy = np.load(os.path.join(data_path, 'elasticity/Meshes/Random_UnitCell_XY_10.npy'))
-    input_xy = torch.tensor(input_xy, dtype=torch.float).permute(2, 0, 1)
-
-    train_s = input_s[:ntrain]
-    test_s = input_s[-ntest:]
-    train_xy = input_xy[:ntrain]
-    test_xy = input_xy[-ntest:]
-
-    y_normalizer = UnitTransformer(train_s)
-    train_s = y_normalizer.encode(train_s)
-
+    root = Path(data_path) / 'elasticity/Meshes'
+    y = torch.tensor(np.load(root / 'Random_UnitCell_sigma_10.npy'), dtype=torch.float).T
+    x = torch.tensor(np.load(root / 'Random_UnitCell_XY_10.npy'), dtype=torch.float).permute(2, 0, 1)
+    _check_split(ntrain, ntest, len(x))
+    if x.shape[:2] != y.shape:
+        raise ValueError(f'Elasticity feature/label mismatch: {x.shape}, {y.shape}')
+    yn = UnitTransformer(y[:ntrain])
     return {
-        'x_train': train_xy, 'y_train': train_s,
-        'x_test': test_xy, 'y_test': test_s,
-        'y_normalizer': y_normalizer,
-        'resolution': train_xy.shape[-2], 'in_channels': 0, 'coord_dim': 2,
-        'task_type': 'elasticity',
+        'x_train': x[:ntrain], 'y_train': yn.encode(y[:ntrain]),
+        'x_test': x[-ntest:], 'y_test': y[-ntest:], 'y_normalizer': yn,
+        'resolution': x.shape[1], 'in_channels': 0, 'coord_dim': 2, 'task_type': 'elasticity',
     }
+
+
+def _load_mesh(data_path, ntrain, ntest, rx, ry, prefix, channel, task):
+    def read(key):
+        a = np.load(Path(data_path) / f'{prefix}_{key}.npy', mmap_mode='r')
+        _check_split(ntrain, ntest, len(a))
+        if key == 'Q':
+            a = a[:, channel]
+        return torch.tensor(a[:ntrain + ntest, ::rx, ::ry], dtype=torch.float)
+
+    x = torch.stack((read('X'), read('Y')), dim=-1)
+    y = read('Q')
+    if x.shape[:3] != y.shape:
+        raise ValueError(f'{prefix} feature/label mismatch: {x.shape}, {y.shape}')
+    h, w = y.shape[1:]
+    x, y = x.flatten(1, 2), y.flatten(1, 2)
+    data = {'resolution': h, 'width': w, 'in_channels': 0, 'coord_dim': 2, 'task_type': task}
+    if task == 'pipe':
+        xn, yn = UnitTransformer(x[:ntrain]), UnitTransformer(y[:ntrain])
+        x = xn.encode(x)
+        data.update(x_normalizer=xn, y_normalizer=yn)
+    data.update(x_train=x[:ntrain], x_test=x[ntrain:], y_test=y[ntrain:],
+                y_train=yn.encode(y[:ntrain]) if task == 'pipe' else y[:ntrain])
+    return data
 
 
 def load_airfoil_pde(data_path, ntrain, ntest, downsamplex=1, downsampley=1):
-    r1, r2 = downsamplex, downsampley
-    s1 = int(((221 - 1) / r1) + 1)
-    s2 = int(((51 - 1) / r2) + 1)
-
-    inputX = np.load(os.path.join(data_path, 'NACA_Cylinder_X.npy'))
-    inputY = np.load(os.path.join(data_path, 'NACA_Cylinder_Y.npy'))
-    input = torch.stack([torch.tensor(inputX, dtype=torch.float),
-                         torch.tensor(inputY, dtype=torch.float)], dim=-1)
-
-    output = np.load(os.path.join(data_path, 'NACA_Cylinder_Q.npy'))[:, 4]
-    output = torch.tensor(output, dtype=torch.float)
-
-    x_train = input[:ntrain, ::r1, ::r2][:, :s1, :s2].reshape(ntrain, -1, 2)
-    y_train = output[:ntrain, ::r1, ::r2][:, :s1, :s2].reshape(ntrain, -1)
-    x_test = input[ntrain:ntrain + ntest, ::r1, ::r2][:, :s1, :s2].reshape(ntest, -1, 2)
-    y_test = output[ntrain:ntrain + ntest, ::r1, ::r2][:, :s1, :s2].reshape(ntest, -1)
-
-    return {
-        'x_train': x_train, 'y_train': y_train,
-        'x_test': x_test, 'y_test': y_test,
-        'resolution': s1, 'in_channels': 0, 'coord_dim': 2,
-        'task_type': 'airfoil_pde',
-    }
+    return _load_mesh(data_path, ntrain, ntest, downsamplex, downsampley, 'NACA_Cylinder', 4, 'airfoil_pde')
 
 
 def load_pipe(data_path, ntrain, ntest, downsamplex=1, downsampley=1):
-    r1, r2 = downsamplex, downsampley
-    s1 = int(((129 - 1) / r1) + 1)
-    s2 = int(((129 - 1) / r2) + 1)
-    N = ntrain + ntest
-
-    inputX = np.load(os.path.join(data_path, 'Pipe_X.npy'))
-    inputY = np.load(os.path.join(data_path, 'Pipe_Y.npy'))
-    input = torch.stack([torch.tensor(inputX, dtype=torch.float),
-                         torch.tensor(inputY, dtype=torch.float)], dim=-1)
-
-    output = np.load(os.path.join(data_path, 'Pipe_Q.npy'))[:, 0]
-    output = torch.tensor(output, dtype=torch.float)
-
-    x_train = input[:N][:ntrain, ::r1, ::r2][:, :s1, :s2].reshape(ntrain, -1, 2)
-    y_train = output[:N][:ntrain, ::r1, ::r2][:, :s1, :s2].reshape(ntrain, -1)
-    x_test = input[:N][-ntest:, ::r1, ::r2][:, :s1, :s2].reshape(ntest, -1, 2)
-    y_test = output[:N][-ntest:, ::r1, ::r2][:, :s1, :s2].reshape(ntest, -1)
-
-    x_normalizer = UnitTransformer(x_train)
-    y_normalizer = UnitTransformer(y_train)
-    x_train = x_normalizer.encode(x_train)
-    x_test = x_normalizer.encode(x_test)
-    y_train = y_normalizer.encode(y_train)
-
-    return {
-        'x_train': x_train, 'y_train': y_train,
-        'x_test': x_test, 'y_test': y_test,
-        'x_normalizer': x_normalizer, 'y_normalizer': y_normalizer,
-        'resolution': s1, 'in_channels': 0, 'coord_dim': 2,
-        'task_type': 'pipe',
-    }
+    return _load_mesh(data_path, ntrain, ntest, downsamplex, downsampley, 'Pipe', 0, 'pipe')
 
 
-# ---------------------------------------------------------------------------
-# Unified training loop
-# ---------------------------------------------------------------------------
-
-def train_pde(model, data_info, cfg):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = model.to(device)
-    myloss = TestLoss(size_average=False)
-    task_type = data_info['task_type']
-    ntrain = data_info['x_train'].shape[0]
-    ntest = data_info['x_test'].shape[0]
-    batch_size = cfg.get('batch_size', 8)
-    epochs = cfg.get('epochs', 500)
-    lr = cfg.get('lr', 1e-3)
-    weight_decay = cfg.get('weight_decay', 1e-5)
-    max_grad_norm = cfg.get('max_grad_norm', None)
-    scheduler_type = cfg.get('scheduler', 'OneCycleLR')
-    use_derivative_loss = data_info.get('use_derivative_loss', False)
-
-    if use_derivative_loss:
-        de_x = TestLoss(size_average=False)
-        de_y = TestLoss(size_average=False)
-
-    y_normalizer = data_info.get('y_normalizer')
-    if y_normalizer is not None:
-        y_normalizer.to(device)
-    x_normalizer = data_info.get('x_normalizer')
-    if x_normalizer is not None:
-        x_normalizer.to(device)
-
-    resolution = data_info.get('resolution', 64)
-    dx = 1.0 / resolution if use_derivative_loss else None
-
-    # Build data loaders
-    if task_type == 'ns':
-        pos_train = data_info['pos'].repeat(ntrain, 1, 1)
-        pos_test = data_info['pos'].repeat(ntest, 1, 1)
-        train_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(pos_train, data_info['x_train'], data_info['y_train']),
-            batch_size=batch_size, shuffle=True)
-        test_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(pos_test, data_info['x_test'], data_info['y_test']),
-            batch_size=batch_size, shuffle=False)
-    elif task_type in ('grid',):
-        pos_train = data_info['pos'].repeat(ntrain, 1, 1)
-        pos_test = data_info['pos'].repeat(ntest, 1, 1)
-        train_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(pos_train, data_info['x_train'], data_info['y_train']),
-            batch_size=batch_size, shuffle=True)
-        test_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(pos_test, data_info['x_test'], data_info['y_test']),
-            batch_size=batch_size, shuffle=False)
-    elif task_type == 'elasticity':
-        train_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(data_info['x_train'], data_info['x_train'], data_info['y_train']),
-            batch_size=batch_size, shuffle=True)
-        test_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(data_info['x_test'], data_info['x_test'], data_info['y_test']),
-            batch_size=batch_size, shuffle=False)
+def _loader(data, split, batch_size):
+    x, y = data['x_' + split], data['y_' + split]
+    if 'pos' in data:
+        dataset = TensorDataset(data['pos'].expand(len(x), -1, -1), x, y)
     else:
-        train_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(data_info['x_train'], data_info['x_train'], data_info['y_train']),
-            batch_size=batch_size, shuffle=True)
-        test_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(data_info['x_test'], data_info['x_test'], data_info['y_test']),
-            batch_size=batch_size, shuffle=False)
+        dataset = TensorDataset(x, y)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=split == 'train')
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    if scheduler_type == 'OneCycleLR':
-        scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=lr, epochs=epochs, steps_per_epoch=len(train_loader))
-    else:
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-    save_dir = cfg.get('save_dir', './checkpoints')
-    os.makedirs(save_dir, exist_ok=True)
-    save_name = cfg.get('save_name', 'model')
-    setup_file_logger(os.path.join(save_dir, 'log.txt'))
-
-    start_epoch = 0
-    resume_from = cfg.get('resume_from', None)
-    if resume_from and os.path.exists(resume_from):
-        logger.info(f"Resuming from checkpoint: {resume_from}")
-        checkpoint = torch.load(resume_from, map_location='cpu')
-        if isinstance(checkpoint, dict) and 'model' in checkpoint:
-            model.load_state_dict(checkpoint['model'])
-            if 'optimizer' in checkpoint:
-                optimizer.load_state_dict(checkpoint['optimizer'])
-            if 'scheduler' in checkpoint and checkpoint['scheduler'] is not None:
-                scheduler.load_state_dict(checkpoint['scheduler'])
-            start_epoch = checkpoint.get('epoch', 0) + 1
-        else:
-            # Legacy checkpoint: only model state_dict
-            model.load_state_dict(checkpoint)
-            start_epoch = 0
-        logger.info(f"Resumed training from epoch {start_epoch}")
-
-    for ep in range(start_epoch, epochs):
-        model.train()
-        train_loss = 0
-
-        if task_type == 'ns':
-            noise_std = cfg.get('noise_std', 0.0)
-            T_out = data_info['T_out']
-            for x, fx, yy in train_loader:
-                loss = 0
-                x, fx, yy = x.to(device), fx.to(device), yy.to(device)
-                bsz = x.shape[0]
-                if noise_std > 0:
-                    scale_factor = fx[0].numel() ** 0.5
-                    norm_x = torch.sum(fx ** 2, dim=(1, 2), keepdim=True) ** 0.5
-                    fx = fx + noise_std * (norm_x / scale_factor) * torch.randn_like(fx)
-                for t in range(0, T_out):
-                    y = yy[..., t:t + 1]
-                    im = model(fx, x)
-                    loss += myloss(im.reshape(bsz, -1), y.reshape(bsz, -1))
-                    im = im.unsqueeze(-1)
-                    if t == 0:
-                        pred = im
-                    else:
-                        pred = torch.cat((pred, im), -1)
-                    fx = torch.cat((fx[..., 1:], y), dim=-1)
-                train_loss += loss.item() / T_out
+def _epoch(model, loader, data, device, noise_std=0., optimizer=None, step_lr=None,
+           max_grad_norm=None, max_batches=None):
+    train = optimizer is not None
+    model.train(train)
+    metric = TestLoss(size_average=False)
+    yn = data.get('y_normalizer')
+    ns = data['task_type'] == 'ns'
+    total, full, seen = 0., 0., 0
+    with torch.set_grad_enabled(train):
+        for i, batch in enumerate(loader):
+            pos, *features, target = (v.to(device) for v in batch)
+            fx = features[0] if features else None
+            if train:
                 optimizer.zero_grad()
+            if ns:
+                if train and noise_std > 0:
+                    scale = torch.sum(fx ** 2, dim=(1, 2), keepdim=True) ** 0.5 / fx[0].numel() ** 0.5
+                    fx = fx + noise_std * scale * torch.randn_like(fx)
+                loss, predictions = 0., []
+                for t in range(data['T_out']):
+                    truth = target[..., t:t + 1]
+                    pred = model(fx, pos).reshape_as(truth)
+                    loss = loss + metric(pred, truth)
+                    fx = torch.cat((fx[..., 1:], truth if train else pred), dim=-1)
+                    if not train:
+                        predictions.append(pred)
+                total += loss.detach().item() / data['T_out']
+                if not train:
+                    full += metric(torch.cat(predictions, dim=-1), target).item()
+            else:
+                out = model(fx, pos).reshape_as(target)
+                if yn is not None:
+                    out = yn.decode(out)
+                    if train:
+                        target = yn.decode(target)
+                loss = metric(out, target)
+                total += loss.detach().item()
+                if train and data.get('use_derivative_loss'):
+                    s = data['resolution']
+                    inner = out.reshape(-1, s, s)[:, 1:-1, 1:-1]
+                    padded = F.pad(inner, (1, 1, 1, 1)).reshape(len(out), -1, 1)
+                    gx, gy = central_diff(target.unsqueeze(-1), 1. / s, s)
+                    px, py = central_diff(padded, 1. / s, s)
+                    loss = 0.1 * (metric(px, gx) + metric(py, gy)) + loss
+            if train:
                 loss.backward()
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
-                if scheduler_type == 'OneCycleLR':
-                    scheduler.step()
-        else:
-            for batch in train_loader:
-                if len(batch) == 3:
-                    pos_or_x, fx_or_pos, y = batch
-                else:
-                    continue
-                pos_or_x = pos_or_x.to(device)
-                fx_or_pos = fx_or_pos.to(device)
-                y = y.to(device)
+                if step_lr is not None:
+                    step_lr.step()
+            seen += len(pos)
+            if max_batches and i + 1 >= max_batches:
+                break
+    if train:
+        return {'train_loss': total / seen, 'train_samples': seen}
+    if ns:
+        return {'test_step_loss': total / seen, 'test_full_loss': full / seen, 'test_samples': seen}
+    return {'rel_err': total / seen, 'test_samples': seen}
 
-                optimizer.zero_grad()
 
-                if task_type in ('pipe', 'airfoil_pde', 'elasticity'):
-                    out = model(None, pos_or_x).squeeze(-1)
-                else:
-                    out = model(fx_or_pos, pos_or_x).squeeze(-1)
+def train_pde(model, data_info, cfg):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if device.type == 'cuda':
+        precision = cfg.get('matmul_precision', 'highest')
+        if precision not in ('highest', 'high', 'medium'):
+            raise ValueError(f'Unknown matmul precision: {precision}')
+        torch.set_float32_matmul_precision(precision)
+    model = model.to(device)
+    if 'y_normalizer' in data_info:
+        data_info['y_normalizer'].to(device)
+    batch = cfg.get('batch_size', 8)
+    train_loader = _loader(data_info, 'train', batch)
+    test_loader = _loader(data_info, 'test', batch)
+    epochs, lr = cfg.get('epochs', 500), float(cfg.get('lr', 1e-3))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=float(cfg.get('weight_decay', 1e-5)))
+    one_cycle = cfg.get('scheduler', 'OneCycleLR') == 'OneCycleLR'
+    if one_cycle:
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=lr, epochs=epochs, steps_per_epoch=len(train_loader))
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-                if y_normalizer is not None:
-                    out = y_normalizer.decode(out)
-                    y_decoded = y_normalizer.decode(y)
-                else:
-                    y_decoded = y
-
-                l2loss = myloss(out, y_decoded) if y_normalizer is not None else myloss(out, y)
-
-                if use_derivative_loss:
-                    # Derivative regularization via central differences
-                    s = resolution
-                    out_padded = rearrange(out.unsqueeze(-1), 'b (h w) c -> b c h w', h=s)
-                    out_padded = out_padded[..., 1:-1, 1:-1].contiguous()
-                    out_padded = F.pad(out_padded, (1, 1, 1, 1), "constant", 0)
-                    out_padded = rearrange(out_padded, 'b c h w -> b (h w) c')
-                    gt_grad_x, gt_grad_y = central_diff(y_decoded.unsqueeze(-1), dx, s)
-                    pred_grad_x, pred_grad_y = central_diff(out_padded, dx, s)
-                    deriv_loss = de_x(pred_grad_x, gt_grad_x) + de_y(pred_grad_y, gt_grad_y)
-                    loss_val = 0.1 * deriv_loss + l2loss
-                else:
-                    loss_val = l2loss
-
-                loss_val.backward()
-                if max_grad_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                optimizer.step()
-                if scheduler_type == 'OneCycleLR':
-                    scheduler.step()
-                train_loss += l2loss.item()
-
-        if scheduler_type != 'OneCycleLR':
+    directory = Path(cfg.get('save_dir', './checkpoints'))
+    directory.mkdir(parents=True, exist_ok=True)
+    name = cfg.get('save_name', 'model')
+    eval_only, resume = cfg.get('eval', False), cfg.get('resume_from')
+    smoke = cfg.get('smoke_batches')
+    if eval_only and not resume:
+        raise ValueError('--eval requires --resume_from')
+    if smoke and resume:
+        raise ValueError('Smoke runs must start from scratch')
+    runtime = {'resume_from', 'save_dir', 'save_name', 'eval', 'checkpoint_every', 'stop_after_epochs',
+               'smoke_batches', 'time_limit', 'pause_file'}
+    protocol = {k: v for k, v in cfg.items() if k not in runtime}
+    if data_info.get('use_derivative_loss'):
+        protocol['target_dtype'] = str(data_info['y_train'].dtype)
+    start, best = 0, None
+    if resume:
+        start, best = restore_checkpoint(resume, model, optimizer, scheduler, protocol, eval_only)
+    if eval_only:
+        metrics = _epoch(model, test_loader, data_info, device)
+        logger.info(record_epoch(directory, name + '_eval', dict(epoch=start, **metrics)))
+        return model
+    score = 'test_full_loss' if data_info['task_type'] == 'ns' else 'rel_err'
+    last_path = directory / f'{name}.pt'
+    best_path = directory / f'{name}_best.pt'
+    if not smoke and not resume and any(p.exists() for p in (last_path, best_path, directory / f'{name}.jsonl')):
+        raise FileExistsError(f'Existing run for {name}: use --resume_from or a new --save_dir')
+    stop = min(epochs, cfg.get('stop_after_epochs') or epochs)
+    every = cfg.get('checkpoint_every', 1)
+    if every < 1 or (smoke is not None and smoke < 1):
+        raise ValueError('Checkpoint interval and smoke batch count must be positive')
+    logger.info('protocol=%s start=%d device=%s batch=%d train=%s test=%s', protocol, start, device, batch,
+                data_info['x_train'].shape, data_info['x_test'].shape)
+    for ep in range(start, stop):
+        begin = time.monotonic()
+        metrics = _epoch(model, train_loader, data_info, device, cfg.get('noise_std', 0.), optimizer,
+                         scheduler if one_cycle else None, cfg.get('max_grad_norm'), smoke)
+        if not one_cycle:
             scheduler.step()
-
-        train_loss /= ntrain
-
-        # Evaluation
-        model.eval()
-        rel_err = 0.0
-        test_full_loss = 0.0
-        with torch.no_grad():
-            if task_type == 'ns':
-                T_out = data_info['T_out']
-                for x, fx, yy in test_loader:
-                    loss = 0
-                    x, fx, yy = x.to(device), fx.to(device), yy.to(device)
-                    bsz = x.shape[0]
-                    for t in range(0, T_out):
-                        y = yy[..., t:t + 1]
-                        im = model(fx, x)
-                        loss += myloss(im.reshape(bsz, -1), y.reshape(bsz, -1))
-                        im = im.unsqueeze(-1)
-                        if t == 0:
-                            pred = im
-                        else:
-                            pred = torch.cat((pred, im), -1)
-                        fx = torch.cat((fx[..., 1:], im), dim=-1)
-                    rel_err += loss.item()
-                    test_full_loss += myloss(pred.reshape(bsz, -1), yy.reshape(bsz, -1)).item()
-            else:
-                for batch in test_loader:
-                    if len(batch) == 3:
-                        pos_or_x, fx_or_pos, y = batch
-                    else:
-                        continue
-                    pos_or_x = pos_or_x.to(device)
-                    fx_or_pos = fx_or_pos.to(device)
-                    y = y.to(device)
-
-                    if task_type in ('pipe', 'airfoil_pde', 'elasticity'):
-                        out = model(None, pos_or_x).squeeze(-1)
-                    else:
-                        out = model(fx_or_pos, pos_or_x).squeeze(-1)
-
-                    if y_normalizer is not None:
-                        out = y_normalizer.decode(out)
-                    tl = myloss(out, y).item()
-                    rel_err += tl
-
-        rel_err /= ntest * T_out if task_type == 'ns' else ntest
-        if task_type == 'ns':
-            test_full_loss /= ntest
-            logger.info(f"Epoch {ep} Train loss: {train_loss:.5f} test_step_loss: {rel_err:.5f} test_full_loss: {test_full_loss:.5f}")
-        else:
-            logger.info(f"Epoch {ep} Train loss: {train_loss:.5f} rel_err: {rel_err:.5f}")
-
-        if ep % 100 == 0 or ep == epochs - 1:
-            checkpoint = {
-                'epoch': ep,
-                'model': model.state_dict(),
-                'optimizer': optimizer.state_dict(),
-                'scheduler': scheduler.state_dict(),
-            }
-            torch.save(checkpoint, os.path.join(save_dir, f'{save_name}.pt'))
-
+        metrics.update(_epoch(model, test_loader, data_info, device, max_batches=smoke))
+        metrics.update(epoch=ep + 1, lr=optimizer.param_groups[0]['lr'], seconds=time.monotonic() - begin,
+                       peak_mib=torch.cuda.max_memory_allocated() / 2**20 if device.type == 'cuda' else 0.)
+        if smoke:
+            logger.info(record_epoch(directory, name + '_smoke', dict(smoke=True, **metrics)))
+            break
+        improved = best is None or metrics[score] < best[score]
+        if improved:
+            best = {'epoch': ep + 1, score: metrics[score]}
+        logger.info(record_epoch(directory, name, metrics))
+        pause = ((cfg.get('time_limit') and time.time() >= cfg['time_limit']) or
+                 (cfg.get('pause_file') and Path(cfg['pause_file']).exists()))
+        if improved:
+            save_checkpoint(best_path, ep, model, optimizer, scheduler, protocol, metrics, best)
+        if (ep + 1) % every == 0 or ep + 1 == stop or pause:
+            save_checkpoint(last_path, ep, model, optimizer, scheduler, protocol, metrics, best)
+        if pause:
+            logger.info('Paused at epoch %d', ep + 1)
+            break
     return model

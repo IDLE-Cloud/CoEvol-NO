@@ -21,7 +21,9 @@ import torch.nn as nn
 import numpy as np
 from timm.models.layers import trunc_normal_
 
-from baselines.transolver.physics_attention import Physics_Attention_Structured_Mesh_2D
+from baselines.transolver.physics_attention import (
+    Physics_Attention_Structured_Mesh_2D, Physics_Attention_Irregular_Mesh,
+)
 from baselines.transolver.embedding import timestep_embedding
 
 ACTIVATION = {
@@ -65,10 +67,12 @@ class TransolverBlockPC(nn.Module):
         self.momentum_beta = momentum_beta
 
         self.ln_1 = nn.LayerNorm(hidden_dim)
-        self.Attn = Physics_Attention_Structured_Mesh_2D(
-            hidden_dim, heads=num_heads, dim_head=hidden_dim // num_heads,
-            dropout=dropout, slice_num=slice_num, H=H, W=W,
-        )
+        params = dict(heads=num_heads, dim_head=hidden_dim // num_heads,
+                      dropout=dropout, slice_num=slice_num)
+        if H is None and W is None:
+            self.Attn = Physics_Attention_Irregular_Mesh(hidden_dim, **params)
+        else:
+            self.Attn = Physics_Attention_Structured_Mesh_2D(hidden_dim, H=H, W=W, **params)
         self.ln_2 = nn.LayerNorm(hidden_dim)
         self.mlp = MLP(hidden_dim, int(hidden_dim * mlp_ratio), hidden_dim,
                         n_layers=0, res=False, act=act)

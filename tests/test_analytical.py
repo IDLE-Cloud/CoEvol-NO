@@ -32,6 +32,7 @@ def check(name, auto, anal):
         passed += 1
     else:
         failed += 1
+        raise AssertionError(f'{name}: max diff = {diff:.2e}, tolerance = {ATOL}')
     return ok
 
 
@@ -224,7 +225,7 @@ def test_full_block_consistency():
     """Verify analytical S + X gradients produce same block output as autograd."""
     block = DualExactBlock(
         dim_lat=128, dim_tok=128, num_heads=8, mlp_ratio=1.0,
-        drop_path=0., x_exact_update=False, s_approximate=False,
+        drop_path=0., x_exact_update=False, s_approximate=False, analytical=False,
     )
     block.eval()
 
@@ -247,9 +248,9 @@ def test_full_block_consistency():
 
     grad_X, _ = compute_x_gradient_analytical(attn, x_lat_final, x_tok_n, delta_S)
     mx = attn.x_momentum_beta * torch.zeros_like(x_tok_n) + attn.proj_tok(grad_X)
-    x_tok_norm_updated = x_tok_n + attn.drop_path_x(attn.eta_x * mx)
+    x_tok_norm_updated = x_tok_n + attn.drop_path_x(mx)
 
-    x_tok_final = x_tok_raw + (x_tok_norm_updated - x_tok_n)
+    x_tok_final = x_tok_raw + block.drop_path_tok1(block.ls_tok1(x_tok_norm_updated - x_tok_n))
     x_tok_final = x_tok_final + block.ls_tok2(block.mlp_tok(block.norm_tok2(x_tok_final)))
 
     check("Block S output", x_lat_a, x_lat_final)

@@ -34,6 +34,7 @@ training:
   lr: 0.001
   epochs: 500
   batch_size: 8
+  matmul_precision: high
   scheduler: OneCycleLR
   weight_decay: 1.0e-5
   max_grad_norm: null

@@ -1,56 +1,44 @@
-"""AirfRANS dataset loading utilities.
+"""AirfRANS mesh-node protocol with geometry-only surface identification."""
 
-Copied from Airfoil-Design-AirfRANS/dataset/dataset.py with path cleanup.
-Requires: torch_geometric, pyvista
-"""
+from pathlib import Path
 
-import torch
 import numpy as np
-import os.path as osp
+import pyvista as pv
+from scipy.spatial import cKDTree
+import torch
+from torch_geometric.data import Data
 
-try:
-    from torch_geometric.data import Data
-    HAS_PYG = True
-except ImportError:
-    HAS_PYG = False
+from tasks.industrial import normalize
+
+
+def mesh_data(name, internal, boundary):
+    speed, alpha = map(float, name.split('_')[2:4])
+    angle = alpha * np.pi / 180
+    pos = np.asarray(internal.points[:, :2])
+    dist, idx = cKDTree(pos).query(boundary.points[:, :2], k=2)
+    if (not len(idx) or (dist[:, 0] > 1e-7).any() or (dist[:, 1] == dist[:, 0]).any()
+            or len(np.unique(idx[:, 0])) != len(idx)):
+        raise ValueError(f'{name}: ambiguous or missing surface coordinates')
+    surface = idx[:, 0]
+    surf = np.zeros(len(pos), dtype=bool)
+    surf[surface] = True
+    normal = np.zeros_like(pos)
+    normal[surface] = -boundary.point_data['Normals'][:, :2]
+    flow = np.broadcast_to(speed * np.array([np.cos(angle), np.sin(angle)]), pos.shape)
+    fields = internal.point_data
+    x = np.column_stack((pos, flow, -fields['implicit_distance'], normal))
+    y = np.column_stack((fields['U'][:, :2], fields['p'], fields['nut']))
+    return Data(pos=torch.tensor(pos, dtype=torch.float), x=torch.tensor(x, dtype=torch.float),
+                y=torch.tensor(y, dtype=torch.float), surf=torch.from_numpy(surf))
 
 
 def Dataset(data_list, norm=False, sample=None, coef_norm=None, my_path='.'):
+    if sample is not None:
+        raise ValueError('Only the mesh-node protocol (sample=None) is supported')
     dataset = []
-    coef_norms = []
-
-    for idx in range(len(data_list)):
-        path = data_list[idx]
-        if not path.endswith('.vtk'):
-            continue
-        try:
-            import pyvista as pv
-            mesh = pv.read(osp.join(my_path, path))
-        except Exception:
-            continue
-
-        pos = torch.tensor(mesh.points, dtype=torch.float)
-        x = torch.tensor(np.stack([mesh['Velocity'][:, 0], mesh['Velocity'][:, 1],
-                                    mesh['Pressure'][:, 0], mesh['Turbulent_viscosity'][:, 0],
-                                    mesh['Distance_function'][:, 0]], axis=-1), dtype=torch.float)
-        y = torch.tensor(np.stack([mesh['Velocity'][:, 0], mesh['Velocity'][:, 1],
-                                    mesh['Pressure'][:, 0], mesh['Turbulent_viscosity'][:, 0]], axis=-1), dtype=torch.float)
-        surf = torch.tensor(mesh['Surface_flag'] == 1)
-
-        pos_input = pos[:, :2]
-        x_input = x[:, 2:]
-        full_input = torch.cat([pos_input, x_input], dim=-1)
-
-        data = Data(x=x_input, pos=pos_input, y=y, surf=surf)
-        dataset.append(data)
-        coef_norms.append(x_input)
-
-    if norm and len(coef_norms) > 0:
-        all_x = torch.cat(coef_norms, dim=0)
-        coef_norm = (all_x.mean(0), all_x.std(0))
-
-    if coef_norm is not None:
-        for data in dataset:
-            data.x = (data.x - coef_norm[0]) / coef_norm[1]
-
-    return dataset, coef_norm
+    for name in data_list:
+        base = Path(my_path) / name
+        internal = pv.read(base / f'{name}_internal.vtu')
+        boundary = pv.read(base / f'{name}_aerofoil.vtp')
+        dataset.append(mesh_data(name, internal, boundary))
+    return normalize(dataset, norm, coef_norm)

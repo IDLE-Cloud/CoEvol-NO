@@ -36,7 +36,7 @@ training:
   batch_size: 2
   scheduler: OneCycleLR
   weight_decay: 1.0e-5
-  noise_std: 0.01
+  noise_std: 0.0
   max_grad_norm: null
 
 data:

@@ -91,3 +91,4 @@ if __name__ == '__main__':
     print(f"\n{'='*60}")
     print(f"Result: {'ALL PASS' if all_pass else 'FAILED'}")
     print(f"{'='*60}")
+    raise SystemExit(0 if all_pass else 1)

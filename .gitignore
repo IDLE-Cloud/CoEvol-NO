@@ -7,6 +7,8 @@ build/
 *.whl
 results/
 checkpoints/
+runs/
+.pytest_cache/
 output_pdfs*/
 data/
 *.pt

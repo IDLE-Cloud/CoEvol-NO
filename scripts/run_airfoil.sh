@@ -1,11 +1,5 @@
 #!/bin/bash
-# CoEvol-NO on Airfoil Design (AirfRANS)
-# Usage: bash scripts/run_airfoil.sh /path/to/Dataset [gpu]
-
-DATA_PATH=${1:?"Usage: bash scripts/run_airfoil.sh /path/to/Dataset [gpu]"}
-GPU=${2:-0}
-
-python tasks/airfoil_design/run.py \
-    --config configs/airfoil/full.yaml \
-    --data_path "$DATA_PATH" \
-    --gpu "$GPU"
+set -euo pipefail
+base=$(cd "$(dirname "$0")/.." && pwd)
+exec python "$base/tasks/pde_benchmarks/run.py" --config "$base/configs/pde/airfoil.yaml" \
+    --data_path "${1:?NACA data directory required}" --gpu "${2:-0}" "${@:3}"

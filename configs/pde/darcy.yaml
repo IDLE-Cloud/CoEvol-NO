@@ -7,7 +7,7 @@ model:
   num_latents: 128
   num_heads: 8
   mlp_ratio: 1.0
-  drop_path_rate: 0.1
+  drop_path_rate: 0.2
   qkv_bias: true
   # PC attention
   x_exact_update: false

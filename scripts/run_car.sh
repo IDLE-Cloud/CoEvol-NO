@@ -1,11 +1,5 @@
 #!/bin/bash
-# CoEvol-NO on Car Design (ShapeNetCar)
-# Usage: bash scripts/run_car.sh /path/to/data [gpu]
-
-DATA_PATH=${1:?"Usage: bash scripts/run_car.sh /path/to/data [gpu]"}
-GPU=${2:-0}
-
-python tasks/car_design/run.py \
-    --config configs/car/default.yaml \
-    --data_path "$DATA_PATH" \
-    --gpu "$GPU"
+set -euo pipefail
+base=$(cd "$(dirname "$0")/.." && pwd)
+exec python "$base/tasks/car_design/run.py" --config "$base/configs/car/default.yaml" \
+    --data_path "${1:?ShapeNetCar data directory required}" --gpu "${2:-0}" "${@:3}"
